@@ -18,6 +18,8 @@ test("scratchBase: /tmp/pi on Linux and macOS, os.tmpdir()/pi elsewhere, env ove
   assert.equal(scratchBase("linux", {}), "/tmp/pi");
   assert.equal(scratchBase("darwin", {}), "/tmp/pi");
   assert.equal(scratchBase("win32", {}), path.join(os.tmpdir(), "pi"));
+  // Termux has no writable /tmp: android gets the os.tmpdir() base too.
+  assert.equal(scratchBase("android", {}), path.join(os.tmpdir(), "pi"));
   assert.equal(scratchBase("linux", { [SCRATCH_BASE_ENV]: "/var/scratch/" }), path.resolve("/var/scratch/"));
   assert.equal(scratchBase("win32", { [SCRATCH_BASE_ENV]: "  " }), path.join(os.tmpdir(), "pi")); // blank = unset
 });

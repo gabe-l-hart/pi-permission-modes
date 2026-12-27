@@ -21,7 +21,7 @@ import { networkFiltered, type SandboxController } from "./sandbox.ts";
 export function updateStatus(
   ctx: Pick<ExtensionContext, "ui">,
   mode: ModeDef,
-  sandbox: Pick<SandboxController, "ready" | "warn" | "disabled"> & { switching?: boolean; pendingProfile?: unknown },
+  sandbox: Pick<SandboxController, "ready" | "warn" | "disabled" | "prootBackend"> & { switching?: boolean; pendingProfile?: unknown },
   networkOpen: boolean,
   extra: {
     /** A long-running sandbox step in flight (the Windows install and its profile grant), with its elapsed time; shown instead of the warn. */
@@ -42,7 +42,9 @@ export function updateStatus(
   else if (enforcing && sandbox.switching) status += " " + t.fg("warning", "(applying sandbox profile...)");
   else status += " " + t.fg("dim", enforcing ? "(sandboxed in project dir, alt+m)" : "(alt+m)");
   if (!busy && mode.sandbox.enabled && sandbox.warn && !sandbox.disabled) status += " " + t.fg("error", `(!) ${sandbox.warn}`);
-  if (enforcing && networkFiltered(mode.sandbox)) {
+  if (enforcing && sandbox.prootBackend) {
+    status += "  " + t.fg("dim", "Network: open (proot: unfiltered)"); // proot shares the host network stack
+  } else if (enforcing && networkFiltered(mode.sandbox)) {
     status +=
       "  " + (networkOpen ? t.fg("warning", "Network: open (alt+n)") : t.fg("success", "Network: filtered (alt+n)"));
   } else if (enforcing) {

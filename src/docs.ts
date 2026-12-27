@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 /** Reference key -> `<file>#<github-heading-slug>` under `docs/`. */
 export const DOC_REFS = {
   namespaces: "troubleshooting.md#bubblewrap-namespaces",
+  termuxSandbox: "sandbox.md#termux",
   sandboxUnavailable: "troubleshooting.md#sandbox-unavailable",
   silentFailures: "troubleshooting.md#silent-failures-inside-the-sandbox",
   sshInSandbox: "troubleshooting.md#ssh-in-the-sandbox",

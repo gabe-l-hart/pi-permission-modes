@@ -59,6 +59,7 @@ import { docRef, docsDir, docsPromptBlock, piReferencePaths } from "./docs.ts";
 import { withGitHubTokenHelper } from "./git-auth.ts";
 import { askWithSession, BlockedPaths, deniedByUser, type DenyOption, SessionApprovals } from "./approvals.ts";
 import { localBindingNote, sandboxAwarenessPrompt } from "./awareness.ts";
+import { effectivePlatform } from "./platform.ts";
 import { PROFILE_GRANT_QUESTION, profileExclusions, profileGrantText } from "./sandbox-win.ts";
 import { type PromptParts, writePromptSections } from "./prompt-sections.ts";
 import { bashExecPlan, bashGate, titleWithCommand } from "./bash-enforce.ts";
@@ -250,6 +251,8 @@ export default async function (pi: ExtensionAPI) {
   const effectiveSandbox = (m: ModeDef): SandboxProfile => withDeniedReads(runtimeProfile(m), blocked.list());
 
   const sandbox = new SandboxController();
+  // The loopback relay needs a real Linux namespace sandbox; proot on
+  // Termux shares the host network, so it never gets inbound handling.
   if (process.platform === "linux") {
     sandbox.inbound = {
       ports: () => inbound.ports(),
@@ -713,7 +716,7 @@ export default async function (pi: ExtensionAPI) {
       else ctx.ui.notify(`permission-mode: unknown mode or subcommand "${arg}"; usage: /perm [${config.cycleOrder.join("|")}|init|clear-approvals|blocks|unblock <path>]`, "warning");
     },
   });
-  const networkEnforcing = () => sandbox.ready && networkFiltered(currentMode().sandbox);
+  const networkEnforcing = () => sandbox.ready && !sandbox.prootBackend && networkFiltered(currentMode().sandbox);
 
   const toggleNetwork = async (ctx: ExtensionContext) => {
     uiCtx = ctx;
@@ -922,9 +925,9 @@ export default async function (pi: ExtensionAPI) {
           ...(m.sandbox.macos || process.platform === "darwin"
             ? [`macOS options: enableWeakerNetworkIsolation ${c.enableWeakerNetworkIsolation ? "on" : "off"}${process.platform === "darwin" ? "" : " (macOS only, no effect here)"}`]
             : []),
-          ...(m.sandbox.linux || process.platform === "linux"
+          ...(m.sandbox.linux || effectivePlatform(process.platform) === "linux"
             ? [
-                `Linux options: allowNestedUserNamespaces ${c.allowNestedUserNamespaces ? "on" : "off"}${process.platform === "linux" ? "" : " (Linux only, no effect here)"}`,
+                `Linux options: allowNestedUserNamespaces ${c.allowNestedUserNamespaces ? "on" : "off"}${effectivePlatform(process.platform) === "linux" ? "" : " (Linux only, no effect here)"}`,
               ]
             : []),
           `Deny read:  ${c.filesystem?.denyRead?.join(", ") || "(none)"}`,
@@ -1022,7 +1025,7 @@ export default async function (pi: ExtensionAPI) {
       const parsed = parseExpose(expose);
       if ("error" in parsed) return text(`Background shell not started: ${parsed.error}.`);
       const list = parsed.entries.map(formatEntry).join(", ");
-      if (process.platform === "linux" && ops) {
+      if (process.platform === "linux" && !sandbox.prootBackend && ops) {
         for (const e of parsed.entries) {
           if (e.loopback || lanPortsAllowed.has(e.port)) continue;
           const ok = uiCtx?.hasUI
@@ -1176,7 +1179,7 @@ export default async function (pi: ExtensionAPI) {
       const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: {} });
       const { domains = [], reason = "" } = params as { domains?: string[]; reason?: string };
       const m = currentMode();
-      if (!sandbox.ready || !networkFiltered(m.sandbox) || net.open) {
+      if (!sandbox.ready || sandbox.prootBackend || !networkFiltered(m.sandbox) || net.open) {
         return text("Network is not filtered right now - no grant needed, just run the command.");
       }
       const normalized = [...new Set(domains.map(normalizeDomain).filter((d): d is string => d !== undefined))];
@@ -1448,7 +1451,8 @@ export default async function (pi: ExtensionAPI) {
       sessionDomains: net.grants(),
       shells: shells !== undefined && shellsCfg().enabled,
       scratchDir,
-      platform: process.platform,
+      platform: effectivePlatform(process.platform),
+      proot: sandbox.prootBackend,
       windowsLoopback: sandbox.windowsStatus()?.loopbackInstalled,
       windowsProfileRead: sandbox.windowsStatus()?.profileRead,
     });
