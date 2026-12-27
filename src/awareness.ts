@@ -22,6 +22,7 @@
  */
 
 import { docRef } from "./docs.ts";
+import { effectivePlatform } from "./platform.ts";
 import { expandHome } from "./resolve.ts";
 import type { ModeDef } from "./schema.ts";
 
@@ -74,6 +75,8 @@ export interface AwarenessOptions {
   windowsLoopback?: boolean;
   /** Windows: whether the user's profile is readable through the install's profile read grant (minus the credential stores). */
   windowsProfileRead?: "granted" | "absent";
+  /** Termux proot backend: path visibility only, no network or write confinement (see proot.ts). */
+  proot?: boolean;
 }
 
 /** The one-sentence scratch-directory instruction, shared by every variant. */
@@ -97,6 +100,7 @@ const renderWritePath = (p: string): string => (p === "." || p === "./" ? "the p
  * on this platform.
  */
 export function localBindingNote(on: boolean, platform: NodeJS.Platform): string {
+  platform = effectivePlatform(platform);
   if (platform === "win32") return on ? " (installed with loopback open: a server a command starts is reachable from this machine while the command runs)" : " (installed with loopback closed: no listening, local services through the proxy only)";
   if (platform === "darwin") return on ? " (a server a command starts is reachable from this machine while the command runs; loopback is reached directly, past the proxy)" : " (no listening; loopback through the proxy only)";
   return " (the sandbox's loopback is its own on Linux: a server is reachable from this machine through a background shell's expose list only)";
@@ -107,6 +111,7 @@ export function localBindingNote(on: boolean, platform: NodeJS.Platform): string
  * machine can reach one, and that it ends with the command.
  */
 export function localBindingLine(on: boolean, platform: NodeJS.Platform, shells = false): string {
+  platform = effectivePlatform(platform); // Android renders the Linux line.
   const within = "it ends with the command, so start, use and stop it within one command (`server & sleep 30; curl ...; kill %1`)";
   if (platform === "linux") {
     return (
@@ -152,6 +157,11 @@ export function sandboxAwarenessPrompt(mode: ModeDef, opts: AwarenessOptions): s
 
   const lines = [header, "", "Bash runs inside an OS-level sandbox with these boundaries:", ""];
 
+  if (opts.proot) {
+    lines.push(
+      "- This sandbox is proot on Termux (path visibility only): denied paths and unbound locations do not exist inside bash, but the network is NOT filtered and bound paths (including $PREFIX) are writable, and a read-only mode is not enforced by the sandbox itself - the prompt gating still applies.",
+    );
+  }
   if (!sb.writable) {
     lines.push(
       "- Bash is READ-ONLY: filesystem writes from bash fail regardless of path (no mkdir, no redirects, no installs). Use the Write/Edit tools for the file changes this mode permits.",
@@ -167,7 +177,7 @@ export function sandboxAwarenessPrompt(mode: ModeDef, opts: AwarenessOptions): s
   if (sb.denyWrite?.length) {
     lines.push(`- Additionally write-denied: ${sb.denyWrite.join(", ")}.`);
   }
-  const platform = opts.platform ?? process.platform;
+  const platform = effectivePlatform(opts.platform ?? process.platform);
   const win32 = platform === "win32";
   if (win32) {
     // The Windows backend runs commands as another account: reads are what
@@ -255,7 +265,11 @@ export function sandboxAwarenessPrompt(mode: ModeDef, opts: AwarenessOptions): s
       );
     }
   }
-  lines.push(localBindingLine(platform === "win32" && opts.windowsLoopback !== undefined ? opts.windowsLoopback : sb.allowLocalBinding !== false, platform, opts.shells !== false));
+  if (opts.proot) {
+    lines.push("- Network: unrestricted - proot shares the host network stack, so domain filtering does not apply here; servers a command starts are reachable from this machine while the command runs.");
+  } else {
+    lines.push(localBindingLine(platform === "win32" && opts.windowsLoopback !== undefined ? opts.windowsLoopback : sb.allowLocalBinding !== false, platform, opts.shells !== false));
+  }
   if (platform === "linux" && !sb.linux?.allowNestedUserNamespaces) {
     // The runtime refuses nested user namespaces since 0.0.80; the programs
     // that need one fail with EPERM and a message that does not name the cause.

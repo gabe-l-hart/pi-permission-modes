@@ -301,3 +301,16 @@ test("masksSshKeys: the most specific entry decides (an allow of ~ above a deny 
   const open = sandboxAwarenessPrompt(mode({}, { allowRead: ["~/.ssh"] }), { active: true })!;
   assert.doesNotMatch(open, /SSH keys are unreadable/);
 });
+
+test("sandbox awareness: android renders the Linux lines", () => {
+  const android = sandboxAwarenessPrompt(mode(), { active: true, platform: "android" })!;
+  const linux = sandboxAwarenessPrompt(mode(), { active: true, platform: "linux" })!;
+  assert.equal(android, linux);
+});
+
+test("sandbox awareness: proot states the reduced guarantees", () => {
+  const text = sandboxAwarenessPrompt(mode(), { active: true, platform: "android", proot: true })!;
+  assert.match(text, /proot on Termux \(path visibility only\)/);
+  assert.match(text, /network is NOT filtered/);
+  assert.match(text, /Network: unrestricted - proot shares the host network stack/);
+});
