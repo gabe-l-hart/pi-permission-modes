@@ -55,13 +55,23 @@ checks them:
   `cd ... && npm install`). `pi install` normally does this for you.
 - **`sandbox dependencies`**: on Linux `bubblewrap`, `socat`, or `ripgrep`
   is missing from `PATH`: `sudo apt install -y bubblewrap socat ripgrep`
-  (the package is `bubblewrap`, the binary is `bwrap`). A root caller without
+  (the package is `bubblewrap`, the binary is `bwrap`); on Termux,
+  `pkg install bubblewrap socat ripgrep`. A root caller without
   `CAP_SETFCAP` is reported here too.
 - **`sandbox init failed`**: the runtime threw while starting its proxy or
   its mounts; the message carries the runtime's error.
 - **`sandbox unsupported on this platform`**: WSL1 (no user namespaces) or
   another platform the runtime does not know. On Windows the message is
   `sandbox unsupported on Windows (run pi under WSL2)`.
+- **`sandbox unsupported on Termux: ...`**: Android's kernel or SELinux
+  blocks the primitives bubblewrap needs - unprivileged user namespaces
+  and a readable `/proc/sys/kernel/overflowuid`. Installing
+  `bubblewrap`/`socat`/`ripgrep` is not enough on a stock kernel; the
+  extension probes `unshare --user` and a real `bwrap` run at startup.
+  If `proot` is installed (`pkg install proot`), sandboxed bash falls
+  back to proot path-visibility isolation instead (no network or write
+  confinement - the footer warns); without proot the sandboxed modes
+  prompt instead; see [sandbox.md, Termux](sandbox.md#termux).
 
 `/sandbox` prints the reason as well. `pi --no-sandbox` produces the same
 degraded state on purpose.

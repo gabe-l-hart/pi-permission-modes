@@ -69,6 +69,15 @@ runs unsandboxed. The fix is a small AppArmor profile or one sysctl:
 [docs/troubleshooting.md](docs/troubleshooting.md#bubblewrap-namespaces).
 WSL1 has no user namespaces at all; the sandbox reports it as unsupported.
 
+**Termux (Android).** Recognized and probed at startup: when the kernel
+allows unprivileged user namespaces and bubblewrap can start, the Linux
+sandbox is used. On stock kernels/SELinux bubblewrap cannot run, so with
+`proot` installed sandboxed bash falls back to proot path-visibility
+isolation (denied paths hidden, no network or write confinement - the
+footer warns); without proot it reports `sandbox unsupported on Termux`
+and the sandboxed modes prompt instead
+([docs/sandbox.md](docs/sandbox.md#termux)).
+
 **macOS.** The sandbox uses the built-in `sandbox-exec` - no extra packages.
 Go tools (`gh`, `kubectl`, `terraform`) need an opt-in switch per mode
 ([docs/sandbox.md](docs/sandbox.md#macos)); loopback services and local

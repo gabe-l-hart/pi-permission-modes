@@ -6,6 +6,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Termux (Android) recognized, probed, and degraded honestly.**
+  `process.platform === "android"` no longer reads as an unknown
+  platform: the extension probes `unshare --user` and a real `bwrap`
+  run at sandbox init and only then takes the Linux path
+  (mapping `android` to `linux` for the runtime and the Linux-only
+  branches, scratch under `$PREFIX/tmp`). Stock kernels/SELinux block
+  both primitives, so on those devices the sandboxed modes degrade
+  with a Termux-specific reason instead of a false "ready"; see
+  [docs/sandbox.md, Termux](docs/sandbox.md#termux).
+- **proot fallback on Termux.** When bubblewrap cannot run and `proot`
+  is installed, sandboxed bash runs under `proot` instead: an empty
+  guest rootfs with only the profile's binds, so `denyRead` paths and
+  unbound locations do not exist inside bash. It is path-visibility
+  isolation only - no network filtering and no write confinement for
+  bound paths - and the footer, awareness prompt, and docs say so;
+  the policy layer's prompts still gate out-of-project writes.
+
 ## [2.7.2]
 
 ### Changed

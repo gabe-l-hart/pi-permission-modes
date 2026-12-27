@@ -2,8 +2,8 @@
 
 The OS sandbox is the real enforcement for the bash tool. When a mode's
 `sandbox.enabled` is true, every in-project bash command runs wrapped by
-`@anthropic-ai/sandbox-runtime`: bubblewrap on Linux (including WSL2),
-`sandbox-exec` on macOS. Writes are confined to `allowWrite`, the configured
+`@anthropic-ai/sandbox-runtime`: bubblewrap on Linux (including WSL2,
+and Termux when the kernel allows it), `sandbox-exec` on macOS. Writes are confined to `allowWrite`, the configured
 `denyRead` paths are unreadable, and network traffic goes through a filtering
 proxy, whatever the command does. Only bash is sandboxed; the file tools are
 policy-gated ([permissions.md](permissions.md)).
@@ -245,6 +245,62 @@ escape heuristic anyway. Literal paths, `~` expands, globs are ignored.
 Global config only: a project may remove entries, never add one. `/sandbox`
 lists the roots.
 
+## Termux
+
+Termux runs Node with `process.platform === "android"`, a value the
+sandbox runtime does not know, so the extension recognizes Android and
+treats it as Linux (an Android kernel is a Linux kernel: bubblewrap,
+seccomp and the socat bridge are the Linux path) - but only after
+probing the device, because stock Android usually cannot run the
+sandbox at all:
+
+- Unprivileged user namespaces are commonly refused (`unshare --user`
+  fails with `EINVAL`/`EPERM` on many stock kernels), and bubblewrap
+  needs them.
+- Stock bubblewrap dies before doing anything else when
+  `/proc/sys/kernel/overflowuid` is unreadable, which Android's SELinux
+  policy does for unprivileged apps (`bwrap: Can't read
+  /proc/sys/kernel/overflowuid: Permission denied`).
+
+The probe is `unshare --user --map-root-user true` plus a real
+`bwrap --ro-bind / / true` run (`bwrap --version` alone is not
+enough: it short-circuits before the `overflowuid` read). On a device
+or ROM where both probes pass (a kernel that allows unprivileged user
+namespaces and a readable `overflowuid`), the full Linux path is used:
+the scratch directory is under `$PREFIX/tmp` (there is no writable
+`/tmp`), and background shells get the Linux relay treatment.
+`pkg install bubblewrap socat ripgrep` provides the dependencies;
+installing them is not enough on a stock kernel - the probes decide.
+
+### proot fallback
+
+When the bubblewrap probe fails and `proot` is installed
+(`pkg install proot`), sandboxed bash runs under `proot` instead:
+a ptrace-based user-space chroot with an empty guest rootfs and only
+the binds the profile allows. This is **path-visibility isolation,
+not a kernel sandbox** - it enforces what a command can *see*, and
+nothing else:
+
+- Denied paths (`denyRead`, plus the session's blocked list) are
+  hidden behind empty binds, and unbound locations do not exist in
+  the guest. The policy layer still prompts for out-of-project
+  writes; proot only adds that a denied path cannot be read even if
+  a command slips past the prompts.
+- No write confinement for bound paths: proot has no read-only
+  bind, so `$PREFIX` and the project stay writable (and a read-only
+  mode is not enforced by the sandbox itself).
+- No network filtering: proot shares the host network stack. Domain
+  allowlists, `/net`, and `request_network_access` do not apply; the
+  footer shows `Network: open (proot: unfiltered)`.
+- Same uid, ptrace is advisory: a determined command can escape
+  what proot hides. Treat it as a visibility guard, not a jail.
+
+The footer always shows the reduced-guarantee warning
+(`proot on Termux: filesystem isolation only ...`), and the awareness
+prompt states the limits. If `proot` is not installed either, the
+modes degrade with the Termux-specific reason (`sandbox unsupported
+on Termux: ...`) and prompt instead of running unsandboxed silently.
+
 ## Linux
 
 A sandboxed command has a network namespace of its own, with its own
@@ -429,6 +485,7 @@ which TLS clients work.
 | Linux, WSL2 | bubblewrap plus a seccomp write observer | needs `bubblewrap`, `socat`, `ripgrep` on `PATH`; Ubuntu 24.04 and newer need an AppArmor exception ([troubleshooting.md](troubleshooting.md#bubblewrap-namespaces)); programs that sandbox themselves need the [Linux](#linux) switch |
 | macOS | `sandbox-exec` | no extra packages; globs allowed in the path lists; [local binding](#local-binding) opens loopback directly; Go TLS verification needs the [macOS](#macos) switch |
 | WSL1 | none | no user namespaces; reported as unsupported, the sandboxed modes prompt instead |
+| Termux (Android) | bubblewrap, when the kernel allows it | probed at startup; stock kernels/SELinux usually block user namespaces and `overflowuid`, so it reports unsupported and the sandboxed modes prompt instead (see [Termux](#termux)) |
 | Windows | the runtime's native backend (alpha): a separate local account, a firewall rule keyed on it, NTFS permission entries | needs Git for Windows and one elevated `/sandbox install`; see [Windows](#windows). Until then the sandboxed modes prompt instead |
 
 When the sandbox is unavailable, Default, Plan, and Build show
