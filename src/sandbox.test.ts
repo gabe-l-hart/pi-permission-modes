@@ -327,9 +327,16 @@ test("exec: a wrap that throws is surfaced with the runtime's error code and is 
 });
 
 test("exec: a bubblewrap namespace failure gets the AppArmor hint, other failures do not", async () => {
+  // The generic hint is the non-Termux path: scrub the Termux markers so
+  // this test means the same on Termux itself.
+  const savedTermux = process.env.TERMUX_VERSION;
+  const savedPrefix = process.env.PREFIX;
+  delete process.env.TERMUX_VERSION;
+  delete process.env.PREFIX;
   const rt = fakeRuntime();
   const ops = createSandboxedBashOps(rt.manager);
   let out = "";
+  try {
   const failing = "echo 'bwrap: setting up uid map: Operation not permitted' >&2; exit 1";
   const res = await ops.exec(failing, process.cwd(), { onData: (b) => (out += String(b)), signal: undefined as never, timeout: 10 });
   assert.equal(res.exitCode, 1);
@@ -343,6 +350,10 @@ test("exec: a bubblewrap namespace failure gets the AppArmor hint, other failure
   assert.match(out, /apparmor_restrict_unprivileged_userns/);
   out = "";
   await ops.exec("echo 'bwrap: something else' >&2; exit 1", process.cwd(), { onData: (b) => (out += String(b)), signal: undefined as never, timeout: 10 });
+  } finally {
+    if (savedTermux === undefined) delete process.env.TERMUX_VERSION; else process.env.TERMUX_VERSION = savedTermux;
+    if (savedPrefix === undefined) delete process.env.PREFIX; else process.env.PREFIX = savedPrefix;
+  }
   assert.doesNotMatch(out, /apparmor/);
   out = "";
   await ops.exec("echo 'Operation not permitted' >&2; exit 0", process.cwd(), { onData: (b) => (out += String(b)), signal: undefined as never, timeout: 10 });
@@ -540,4 +551,89 @@ test("controller: switchNeedsRestart, a restart held for running shells, retryPe
   assert.equal(m.pendingProfile, undefined);
   assert.deepEqual(calls, ["reset", "initialize", "reset", "initialize"]);
   assert.equal(m.lastSwitch, "full");
+});
+
+test("controller: android degrades on a failed Termux probe without loading the runtime", async () => {
+  const notes: string[] = [];
+  const c = new SandboxController();
+  await c.init({
+    cwd: process.cwd(),
+    noSandbox: false,
+    hasUI: true,
+    notify: (m) => notes.push(m),
+    profile: { enabled: true, writable: true, allowWrite: ["."] },
+    platform: "android",
+    probeTermux: () => ({ ok: false, warn: "sandbox unsupported on Termux: this kernel does not allow unprivileged user namespaces, and bubblewrap cannot start (it cannot read /proc/sys/kernel/overflowuid)" }),
+    probeProot: () => false,
+    loadRuntime: async () => assert.fail("a failed probe must not load the runtime"),
+  });
+  assert.equal(c.ready, false);
+  assert.equal(c.prootBackend, false);
+  assert.match(c.warn ?? "", /sandbox unsupported on Termux/);
+  assert.match(notes.join("\n"), /sandbox\.md#termux/);
+});
+
+test("controller: android falls back to proot when bubblewrap fails but proot is present", async () => {
+  const notes: string[] = [];
+  const c = new SandboxController();
+  await c.init({
+    cwd: process.cwd(),
+    noSandbox: false,
+    hasUI: true,
+    notify: (m) => notes.push(m),
+    profile: { enabled: true, writable: true, allowWrite: ["."] },
+    platform: "android",
+    probeTermux: () => ({ ok: false, warn: "sandbox unsupported on Termux: this kernel does not allow unprivileged user namespaces, and bubblewrap cannot start (it cannot read /proc/sys/kernel/overflowuid)" }),
+    probeProot: () => true,
+    loadRuntime: async () => assert.fail("the proot fallback must not load the runtime"),
+  });
+  assert.equal(c.ready, true);
+  assert.equal(c.prootBackend, true);
+  assert.match(c.warn ?? "", /proot on Termux: filesystem isolation only/);
+  assert.match(notes.join("\n"), /runs under proot instead/);
+  assert.ok(c.bashOps(), "proot backend still hands out bash ops");
+});
+
+test("controller: android takes the Linux path when the Termux probe passes", async () => {
+  const calls: string[] = [];
+  const fakeRuntime = {
+    SandboxManager: {
+      isSupportedPlatform: () => true,
+      checkDependenciesAsync: async () => ({ errors: [], warnings: [] }),
+      initialize: async () => calls.push("initialize"),
+      reset: async () => calls.push("reset"),
+    },
+  };
+  const c = new SandboxController();
+  await c.init({
+    cwd: process.cwd(),
+    noSandbox: false,
+    hasUI: false,
+    notify: () => {},
+    profile: { enabled: true, writable: true, allowWrite: ["."] },
+    platform: "android",
+    probeTermux: () => ({ ok: true, warn: "" }),
+    loadRuntime: async () => fakeRuntime as never,
+  });
+  assert.ok(c.ready, "probe passed: the Linux path initializes");
+  assert.deepEqual(calls, ["initialize"]);
+});
+
+test("exec: a bubblewrap namespace failure on Termux gets the Termux hint, not the AppArmor one", async () => {
+  const savedTermux = process.env.TERMUX_VERSION;
+  const savedPrefix = process.env.PREFIX;
+  process.env.TERMUX_VERSION = "0.118.3";
+  try {
+    const rt = fakeRuntime();
+    const ops = createSandboxedBashOps(rt.manager);
+    let out = "";
+    await ops.exec('echo "bwrap: overflowuid: Permission denied" >&2; exit 1', process.cwd(), { onData: (b) => (out += String(b)), signal: undefined as never, timeout: 10 });
+    assert.match(out, /Termux/);
+    assert.match(out, /overflowuid/);
+    assert.match(out, /see docs\/sandbox\.md#termux/);
+    assert.doesNotMatch(out, /apparmor/);
+  } finally {
+    if (savedTermux === undefined) delete process.env.TERMUX_VERSION; else process.env.TERMUX_VERSION = savedTermux;
+    if (savedPrefix === undefined) delete process.env.PREFIX; else process.env.PREFIX = savedPrefix;
+  }
 });

@@ -8,7 +8,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,8 @@ import { type SandboxConfig, profileToConfig, readOnlyOverride } from "./config-
 import { gitDirsOf } from "./paths.ts";
 import { expandHome } from "./resolve.ts";
 import { expandWinEnv, findGitBash, gitConfigMasked, gitIdentityEnv, grantReadExecute, LAUNCH_ERROR_PREFIX, parseProbe, probeAdvice, probeNotice, probeProblem, probeScript, probeTargets, profileExclusionRelation, readAcl, readGitIdentity, sandboxAceIn, stageGitConfig, stageSrtWin, windowsEnvExports, windowsEnvFile, windowsErrorRef, windowsGitEnv, windowsScript } from "./sandbox-win.ts";
+import { effectivePlatform, isTermuxEnv, normalizeProcessPlatformForSandbox, probeTermuxSandbox, type TermuxProbeResult } from "./platform.ts";
+import { buildProotArgv, prootAvailable, type ProotHideSet } from "./proot.ts";
 import type { SandboxProfile } from "./schema.ts";
 import { isModuleNotFound } from "./util.ts";
 import { isOutsideWin } from "./win-paths.ts";
@@ -132,7 +134,8 @@ let commandDir: string | undefined;
  */
 function commandFileDir(): string | undefined {
   if (commandDir) return commandDir;
-  const base = process.platform === "win32" ? os.tmpdir() : "/tmp";
+  // Termux has no writable /tmp (the prefix tmp dir is the home of os.tmpdir()).
+  const base = process.platform === "win32" || process.platform === "android" ? os.tmpdir() : "/tmp";
   for (const b of [base, os.tmpdir()]) {
     try {
       commandDir = mkdtempSync(path.join(b, "pi-permission-mode-"));
@@ -176,6 +179,16 @@ class StderrHead {
     // (and printed something first) must not get "the command did not run".
     const first = this.text.split("\n", 1)[0];
     if (!/^bwrap: .*(Operation not permitted|Permission denied|No permissions to create)/i.test(first)) return undefined;
+    if (isTermuxEnv()) {
+      // Termux: stock Android kernels/SELinux block the primitives (see
+      // docs/sandbox.md#termux); an AppArmor profile would be a dead end.
+      return (
+        "\n[permission-mode] sandbox: bubblewrap could not set up its namespaces, so the command did not run. " +
+        "On Termux this means the kernel does not allow unprivileged user namespaces or bubblewrap cannot read " +
+        `/proc/sys/kernel/overflowuid under SELinux - the sandbox cannot run on this device (see ${docRef("termuxSandbox")}). ` +
+        "Nothing ran unsandboxed.\n"
+      );
+    }
     return (
       "\n[permission-mode] sandbox: bubblewrap could not set up its namespaces, so the command did not run. " +
       "On Ubuntu 24.04+ this usually means kernel.apparmor_restrict_unprivileged_userns=1: " +
@@ -485,6 +498,75 @@ export interface WindowsOpsOptions {
   parseError?: (stderr: string) => { message: string; code?: string } | undefined;
 }
 
+/**
+ * BashOperations for the Termux proot backend: the command runs as
+ * `proot -r <rootfs> -b ... bash -c <command>` (argv, no quoting pass).
+ * Path visibility only - see proot.ts for what is and is not enforced.
+ * `readOnly` is accepted but cannot be enforced by proot (no read-only
+ * bind); the policy layer still gates writes, and the awareness prompt
+ * says so.
+ */
+export function createProotBashOps(
+  profile: SandboxProfile,
+  setup: { rootfs: string; hide: ProotHideSet },
+  runOpts: { tmpdir?: string; keepWritable?: string[]; extraDenyRead?: readonly string[]; onRun?: () => () => void; onShell?: () => () => void } = {},
+): SandboxedBashOps {
+  const effective = runOpts.extraDenyRead?.length ? withDeniedReads(profile, runOpts.extraDenyRead) : profile;
+  const argvFor = (command: string, cwd: string): string[] =>
+    buildProotArgv(effective, cwd, command, { rootfs: setup.rootfs, hide: setup.hide, tmpdir: runOpts.tmpdir, keepWritable: runOpts.keepWritable });
+  return {
+    async startShell(command, cwd, opts) {
+      if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
+      const commandId = shellCommandId();
+      const shellDone = runOpts.onShell?.();
+      let closed = false;
+      const onClose = () => {
+        if (closed) return;
+        closed = true;
+        shellDone?.();
+      };
+      try {
+        const child = spawn("proot", argvFor(command, cwd), {
+          cwd,
+          env: { ...(opts.env ?? process.env), ...(runOpts.tmpdir ? { TMPDIR: runOpts.tmpdir } : {}) },
+          detached: true,
+          stdio: ["ignore", opts.logFd, opts.logFd],
+        });
+        child.unref();
+        return { child, commandId, onClose };
+      } catch (err) {
+        onClose();
+        throw runError(err);
+      }
+    },
+    async exec(command, cwd, { onData, signal, timeout, env }) {
+      if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
+      if (signal?.aborted) throw new Error("aborted");
+      const runDone = runOpts.onRun?.();
+      try {
+        const child = spawn("proot", argvFor(command, cwd), {
+          cwd,
+          env: { ...(env ?? process.env), ...(runOpts.tmpdir ? { TMPDIR: runOpts.tmpdir } : {}) },
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const kill = () => {
+          if (child.pid) {
+            try {
+              process.kill(-child.pid, "SIGKILL");
+            } catch {
+              child.kill("SIGKILL");
+            }
+          }
+        };
+        return await superviseChild(child, kill, { onData, signal, timeout }, () => {}, () => {});
+      } finally {
+        runDone?.();
+      }
+    },
+  };
+}
+
 /** Kill the broker and whatever of its tree this user may end (the sandboxed child itself dies with the runner's job object). */
 export function killWindowsTree(child: ChildProcess): void {
   if (child.pid && process.platform === "win32") {
@@ -692,6 +774,7 @@ export function commandFilesDir(): string | undefined {
  * ("file_id changed since prior grant").
  */
 export function runtimeExtrasFor(cwd: string, runtimeDir: string | undefined = runtimeInstallDir(), platform: string = process.platform, nodeDir?: string): RuntimeExtras {
+  platform = effectivePlatform(platform); // Android is a Linux kernel for the runtime's seccomp helper.
   const extras: RuntimeExtras = { allowRead: runtimeDir && platform !== "win32" ? [runtimeDir] : [], allowWrite: [], denyWrite: [] };
   // The node that runs pi, readable inside the sandbox even under a strict
   // home: the Linux port relay of a background shell runs on it.
@@ -785,6 +868,10 @@ export interface InitOptions {
   keepWritable?: string[];
   /** Host platform (injected in tests); defaults to `process.platform`. */
   platform?: NodeJS.Platform;
+  /** Android/Termux only: probe kernel/bwrap usability before trusting the Linux path (tests inject). Default: the real `unshare`/`bwrap` probes. */
+  probeTermux?: () => TermuxProbeResult;
+  /** Android/Termux only: is `proot` available as the bwrap fallback (tests inject). Default: the real `proot --version` check. */
+  probeProot?: () => boolean;
   /** Loads the runtime module (injected in tests). */
   loadRuntime?: () => Promise<SandboxRuntime>;
   /**
@@ -965,6 +1052,9 @@ export class SandboxController {
   ready = false;
   disabled = false;
   warn: string | undefined;
+  /** Termux fallback: proot path-visibility isolation (no network/write confinement; see proot.ts). */
+  prootBackend = false;
+  private prootSetup: { rootfs: string; hide: ProotHideSet } | undefined;
   /** Non-fatal findings of the runtime's dependency check (shown once, listed by /sandbox). */
   dependencyWarnings: string[] = [];
   /** Runtime-level additions for the current project (see RuntimeExtras), set by init. */
@@ -1067,7 +1157,17 @@ export class SandboxController {
    * the operations refuse to run rather than run with the wrong grants.
    */
   bashOps(opts: BashOpsOptions = {}): SandboxedBashOps | null {
-    if (!this.manager || !this.profile) return null;
+    if (!this.profile) return null;
+    if (this.prootBackend && this.prootSetup) {
+      return createProotBashOps(this.profile, this.prootSetup, {
+        tmpdir: opts.tmpdir,
+        keepWritable: opts.keepWritable ?? this.keepWritable,
+        extraDenyRead: opts.extraDenyRead,
+        onRun: () => this.runStarted(),
+        onShell: () => this.shellStarted(),
+      });
+    }
+    if (!this.manager) return null;
     if (this.win) {
       if (Boolean(opts.readOnly) !== this.win.readOnly) {
         const notReady = () => {
@@ -1152,7 +1252,7 @@ export class SandboxController {
 
   /** Install instructions shown when the runtime is missing or fails to init. */
   private static installHint(): string {
-    const linux = process.platform === "linux" ? "  (Linux also needs: bubblewrap, socat, ripgrep)" : "";
+    const linux = effectivePlatform(process.platform) === "linux" ? "  (Linux also needs: bubblewrap, socat, ripgrep)" : "";
     return `Fix: cd ${EXTENSION_DIR} && npm install${linux}; see ${docRef("sandboxUnavailable")}`;
   }
 
@@ -1181,12 +1281,15 @@ export class SandboxController {
     this.disabled = false;
     this.degraded = false;
     this.warn = undefined;
+    this.prootBackend = false;
+    this.prootSetup = undefined;
     this.manager = null;
     this.rt = undefined;
     this.win = undefined;
     this.appliedKey = undefined;
     this.dependencyWarnings = [];
-    this.extras = runtimeExtrasFor(cwd, undefined, platform, platform === "linux" ? path.dirname(process.execPath) : undefined);
+    const effPlatform = effectivePlatform(platform);
+    this.extras = runtimeExtrasFor(cwd, undefined, effPlatform, effPlatform === "linux" ? path.dirname(process.execPath) : undefined);
     this.hasUI = hasUI;
     this.notifyFn = notify;
     this.askHost = askHost;
@@ -1231,6 +1334,26 @@ export class SandboxController {
       return;
     }
 
+    // Android (Termux) runs on a Linux kernel, but the runtime does not
+    // know `android`, and stock devices block the primitives bubblewrap
+    // needs. Probe first: only a passing probe earns the Linux path, and
+    // the flip makes the runtime (and later process.platform reads) see it.
+    if (platform === "android") {
+      const verdict = (opts.probeTermux ?? probeTermuxSandbox)();
+      if (!verdict.ok) {
+        // Bubblewrap cannot run here. proot can still hide denied paths
+        // (path visibility, not a kernel sandbox): use it when present,
+        // with the reduced guarantees always on display.
+        if ((opts.probeProot ?? prootAvailable)()) return this.initProotBackend(opts, verdict);
+        return this.degrade(
+          profile,
+          verdict.warn,
+          `permission-mode: OS sandbox unavailable - protection is heuristic-only.\n${verdict.warn}\nSee ${docRef("termuxSandbox")}`,
+        );
+      }
+      normalizeProcessPlatformForSandbox();
+    }
+
     let rt: SandboxRuntime;
     try {
       rt = await loadRuntime();
@@ -1253,7 +1376,7 @@ export class SandboxController {
 
     if (!this.manager.isSupportedPlatform()) {
       // WSL1 has no bubblewrap support; the runtime knows the platforms it runs on.
-      this.warn = `sandbox unsupported on this platform${platform === "linux" ? " (WSL1?)" : ""}`;
+      this.warn = `sandbox unsupported on this platform${effPlatform === "linux" ? " (WSL1?)" : ""}`;
       this.degraded = true;
       this.profile = profile;
       if (hasUI) notify(`permission-mode: OS sandbox unavailable - protection is heuristic-only.\n${this.warn}\nSee ${docRef("sandboxUnavailable")}`);
@@ -1304,6 +1427,44 @@ export class SandboxController {
    * can read it. The in-sandbox self-check runs on the first initialize
    * (see applyProfileNow).
    */
+  /**
+   * Termux fallback when bubblewrap cannot run: proot path-visibility
+   * isolation. Ready, but never quiet about the reduced guarantees:
+   * the warn stays in the footer and the awareness prompt states what
+   * proot does and does not enforce (see proot.ts).
+   */
+  private initProotBackend(opts: InitOptions, bwrapVerdict: TermuxProbeResult): void {
+    const base = path.join(os.tmpdir(), "pi");
+    try {
+      mkdirSync(base, { recursive: true, mode: 0o700 });
+      const rootfs = path.join(base, "proot-root");
+      mkdirSync(rootfs, { recursive: true });
+      chmodSync(rootfs, 0o555); // guest `/`: writes to unbound paths fail
+      const hideDir = path.join(base, "proot-hide");
+      mkdirSync(hideDir, { recursive: true, mode: 0o700 });
+      const hideFile = path.join(base, "proot-hide-file");
+      writeFileSync(hideFile, "", { flag: "w", mode: 0o600 });
+      this.prootSetup = { rootfs, hide: { dir: hideDir, file: hideFile } };
+    } catch {
+      return this.degrade(
+        opts.profile,
+        bwrapVerdict.warn,
+        `permission-mode: OS sandbox unavailable - protection is heuristic-only.\n${bwrapVerdict.warn}\nSee ${docRef("termuxSandbox")}`,
+      );
+    }
+    this.prootBackend = true;
+    this.profile = opts.profile;
+    this.ready = true;
+    this.warn = "proot on Termux: filesystem isolation only - network and write confinement not enforced";
+    if (opts.hasUI) {
+      opts.notify(
+        `permission-mode: bubblewrap cannot run on this device (${bwrapVerdict.warn}), so sandboxed bash runs under proot instead. ` +
+          `proot hides denied paths and unbound locations, but it does not filter the network and bound paths (including $PREFIX) stay writable; ` +
+          `out-of-project writes still prompt. See ${docRef("termuxSandbox")}`,
+      );
+    }
+  }
+
   private async initWindows(opts: InitOptions, rt: SandboxRuntime): Promise<void> {
     const { profile, cwd, hasUI, notify } = opts;
     const hooks = opts.windows ?? {};
@@ -1770,7 +1931,7 @@ export class SandboxController {
       if (this.hasUI) {
         this.notifyFn(
           `permission-mode: sandbox failed to initialize - protection is heuristic-only.\n${this.warn}` +
-            `${process.platform === "linux" ? "\nLinux requires: bubblewrap, socat, ripgrep" : ""}\nSee ${docRef(win ? "windowsInstall" : "sandboxUnavailable")}`,
+            `${effectivePlatform(process.platform) === "linux" ? "\nLinux requires: bubblewrap, socat, ripgrep" : ""}\nSee ${docRef(win ? "windowsInstall" : "sandboxUnavailable")}`,
         );
       }
     }
